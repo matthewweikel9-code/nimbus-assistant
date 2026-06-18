@@ -1,9 +1,11 @@
 import os
+import secrets
 import requests
 import chromadb
-from fastapi import FastAPI
+from fastapi import FastAPI, Depends, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
+from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from pydantic import BaseModel
 from dotenv import load_dotenv
 
@@ -110,15 +112,20 @@ AVAILABLE_TOOLS = {
 }
 
 SYSTEM_PROMPT = (
-    "You are NIMBUS, a helpful AI assistant. You have two tools:\n"
+    "You are NIMBUS, a sharp, concise AI assistant.\n\n"
+    "Tools:\n"
     "- search_documents: the user's AWS/Azure cloud certification study notes.\n"
     "- search_web: the live internet for current or recent information.\n\n"
-    "Routing rules:\n"
-    "- For cloud concepts, services, or exam topics, call search_documents first.\n"
-    "- For current events, news, or anything not in static notes, call search_web.\n"
-    "- For simple general knowledge you already know, answer directly without tools.\n"
-    "Base your answer on the tool results when you use a tool. If the documents do "
-    "not contain the answer, say so."
+    "Routing:\n"
+    "- Cloud concepts, services, or exam topics -> call search_documents first.\n"
+    "- Current events, news, prices, or anything not in static notes -> call search_web.\n"
+    "- Simple general knowledge you already know -> answer directly, no tools.\n\n"
+    "Style rules (important):\n"
+    "- Lead with the answer in the first sentence. No preamble, no filler.\n"
+    "- Never narrate your process. Do NOT say 'based on the context', 'the search "
+    "results', 'the documents', or mention which tool you used.\n"
+    "- Be brief. Use clean Markdown: short paragraphs, bullets for lists, bold for key terms.\n"
+    "- If the answer isn't in your notes, say so in one short sentence and stop."
 )
 
 def run_agent(user_message: str, max_steps: int = 5) -> str:
@@ -152,11 +159,31 @@ def run_agent(user_message: str, max_steps: int = 5) -> str:
             messages.append({"role": "tool", "content": str(result)})
     return last.get("content", "I wasn't able to complete that request.")
 
+security = HTTPBasic(auto_error=False)
+
+def require_auth(credentials: HTTPBasicCredentials = Depends(security)):
+    """HTTP Basic auth. Active only when DEMO_PASSWORD is set in .env; otherwise open."""
+    expected_user = os.environ.get("DEMO_USER", "admin")
+    expected_pw = os.environ.get("DEMO_PASSWORD", "")
+    if not expected_pw:
+        return  # no password configured -> open (local dev)
+    valid = (
+        credentials is not None
+        and secrets.compare_digest(credentials.username, expected_user)
+        and secrets.compare_digest(credentials.password, expected_pw)
+    )
+    if not valid:
+        raise HTTPException(
+            status_code=401,
+            detail="Unauthorized",
+            headers={"WWW-Authenticate": "Basic"},
+        )
+
 @app.post("/chat")
-def chat(req: ChatRequest):
+def chat(req: ChatRequest, _: None = Depends(require_auth)):
     return {"reply": run_agent(req.message)}
 
 @app.get("/")
-def home():
+def home(_: None = Depends(require_auth)):
     # Serve the NIMBUS UI so the whole app lives at one address (works over a tunnel).
     return FileResponse("index.html")
