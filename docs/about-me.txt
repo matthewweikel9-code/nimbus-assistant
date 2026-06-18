@@ -1,0 +1,4 @@
+My name is Matthew. I'm building a personal AI assistant called NIMBUS.
+My favorite programming language is Python.
+I'm working on a cloud computing degree.
+NIMBUS runs on an RTX 4070 GPU.
