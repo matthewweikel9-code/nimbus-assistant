@@ -1,8 +1,13 @@
-from fastapi import FastAPI
-from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
+import os
 import requests
 import chromadb
+from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+from pydantic import BaseModel
+from dotenv import load_dotenv
+
+load_dotenv()  # reads TAVILY_API_KEY from a local .env file (kept out of git)
 
 app = FastAPI()
 app.add_middleware(
@@ -11,6 +16,7 @@ app.add_middleware(
 
 OLLAMA_CHAT = "http://localhost:11434/api/chat"
 OLLAMA_EMBED = "http://localhost:11434/api/embed"
+MODEL = "llama3.1"
 
 # Connect to the vector database that ingest.py created
 collection = chromadb.PersistentClient(path="./chroma_db").get_or_create_collection("nimbus")
@@ -27,25 +33,130 @@ def embed(text: str):
         return data["embedding"]
     raise RuntimeError(f"No embedding returned. Ollama said: {data}")
 
-def retrieve(question: str, k: int = 4):
+def retrieve(question: str, k: int = 8):
     results = collection.query(query_embeddings=[embed(question)], n_results=k)
     docs = results.get("documents") or [[]]
     return docs[0]
 
-def ask_model(prompt: str) -> str:
-    r = requests.post(OLLAMA_CHAT, json={
-        "model": "llama3.1",
-        "messages": [{"role": "user", "content": prompt}],
-        "stream": False,
-    })
-    return r.json()["message"]["content"]
+# ----------------------------------------------------------------------------
+# TOOLS — each is just a Python function the model is allowed to call.
+# ----------------------------------------------------------------------------
+
+def search_documents(query: str) -> str:
+    """Search the user's personal cloud-certification study documents (RAG)."""
+    chunks = retrieve(query)
+    return "\n\n".join(chunks) if chunks else "No relevant documents found."
+
+def search_web(query: str) -> str:
+    """Search the live internet via the Tavily API for current/recent info."""
+    api_key = os.environ.get("TAVILY_API_KEY")
+    if not api_key:
+        return "Web search is unavailable: TAVILY_API_KEY is not set."
+    try:
+        r = requests.post(
+            "https://api.tavily.com/search",
+            json={"api_key": api_key, "query": query, "max_results": 3},
+            timeout=20,
+        )
+        results = r.json().get("results", [])
+    except Exception as e:
+        return f"Web search failed: {e}"
+    if not results:
+        return "No web results found."
+    return "\n\n".join(f"{x.get('title', '')}: {x.get('content', '')}" for x in results)
+
+# The "menu" we hand the model so it knows which tools exist and when to use them.
+TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "search_documents",
+            "description": (
+                "Search the user's personal AWS and Azure cloud-certification study "
+                "notes. Use this for any question about cloud concepts, services, or "
+                "exam material that is likely covered in their documents."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "The search query."}
+                },
+                "required": ["query"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "search_web",
+            "description": (
+                "Search the live internet for current events, recent news, prices, "
+                "or anything that would NOT be in the user's static study documents."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "The search query."}
+                },
+                "required": ["query"],
+            },
+        },
+    },
+]
+
+AVAILABLE_TOOLS = {
+    "search_documents": search_documents,
+    "search_web": search_web,
+}
+
+SYSTEM_PROMPT = (
+    "You are NIMBUS, a helpful AI assistant. You have two tools:\n"
+    "- search_documents: the user's AWS/Azure cloud certification study notes.\n"
+    "- search_web: the live internet for current or recent information.\n\n"
+    "Routing rules:\n"
+    "- For cloud concepts, services, or exam topics, call search_documents first.\n"
+    "- For current events, news, or anything not in static notes, call search_web.\n"
+    "- For simple general knowledge you already know, answer directly without tools.\n"
+    "Base your answer on the tool results when you use a tool. If the documents do "
+    "not contain the answer, say so."
+)
+
+def run_agent(user_message: str, max_steps: int = 5) -> str:
+    """Tool-calling loop: the model decides which tool (if any) to call."""
+    messages = [
+        {"role": "system", "content": SYSTEM_PROMPT},
+        {"role": "user", "content": user_message},
+    ]
+    last = {}
+    for _ in range(max_steps):
+        r = requests.post(OLLAMA_CHAT, json={
+            "model": MODEL,
+            "messages": messages,
+            "tools": TOOLS,
+            "stream": False,
+        })
+        last = r.json().get("message", {})
+        tool_calls = last.get("tool_calls")
+        if not tool_calls:
+            return last.get("content", "")
+        # Record the assistant's tool request, then run each requested tool.
+        messages.append(last)
+        for call in tool_calls:
+            fn = call["function"]["name"]
+            args = call["function"].get("arguments", {}) or {}
+            result = (
+                AVAILABLE_TOOLS[fn](**args)
+                if fn in AVAILABLE_TOOLS
+                else f"Unknown tool: {fn}"
+            )
+            messages.append({"role": "tool", "content": str(result)})
+    return last.get("content", "I wasn't able to complete that request.")
 
 @app.post("/chat")
 def chat(req: ChatRequest):
-    context = "\n\n".join(retrieve(req.message))
-    prompt = (
-        "Answer the question using the context below. "
-        "If the answer isn't in the context, say you don't know based on the documents.\n\n"
-        f"Context:\n{context}\n\nQuestion: {req.message}"
-    )
-    return {"reply": ask_model(prompt)}
+    return {"reply": run_agent(req.message)}
+
+@app.get("/")
+def home():
+    # Serve the NIMBUS UI so the whole app lives at one address (works over a tunnel).
+    return FileResponse("index.html")

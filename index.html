@@ -189,7 +189,11 @@
   </div>
 
 <script>
-  const API_URL = "http://localhost:8000/chat";
+  // Same-origin when served by the backend (works locally and over a tunnel);
+  // falls back to localhost only when the file is opened directly (file://).
+  const API_URL = location.protocol.startsWith("http")
+    ? "/chat"
+    : "http://localhost:8000/chat";
   const messagesEl = document.getElementById("messages");
   const inputEl = document.getElementById("input");
   const sendBtn = document.getElementById("send");
